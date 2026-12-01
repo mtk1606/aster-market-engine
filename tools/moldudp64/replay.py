@@ -1,4 +1,4 @@
-"""Linux IPv4 multicast replay CLI. Run with --help for options."""
+"""Linux IPv4 MoldUDP64 replay CLI. Run with --help for options."""
 
 import argparse
 import ipaddress
@@ -20,9 +20,12 @@ from protocol import (
 )
 
 
-def multicast_sender(args):
+def data_sender(args):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        if args.unicast:
+            sock.bind((args.interface, 0))
+            return sock
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
                         socket.inet_aton(args.interface))
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
@@ -33,9 +36,12 @@ def multicast_sender(args):
     return sock
 
 
-def multicast_receiver(args):
+def data_receiver(args):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        if args.unicast:
+            sock.bind((args.interface, args.port))
+            return sock
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((args.group, args.port))
         membership = socket.inet_aton(args.group) + socket.inet_aton(args.interface)
@@ -47,19 +53,21 @@ def multicast_receiver(args):
 
 
 def send(args):
-    destination = (args.group, args.port)
+    destination = (args.dest if args.unicast else args.group, args.port)
+    data_counter = "unicast_data" if args.unicast else "multicast_data"
     cache = OrderedDict()
-    stats = dict(messages=0, multicast_data=0, injected_drops=0,
+    stats = dict(messages=0, injected_drops=0,
                  injected_swaps=0, repair_requests=0, repair_responses=0)
+    stats[data_counter] = 0
     held = None
 
-    with (args.input.open("rb") as source, multicast_sender(args) as multicast,
+    with (args.input.open("rb") as source, data_sender(args) as stream,
           socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as repair):
         repair.bind((args.interface, args.request_port))
 
         def transmit(data):
-            multicast.sendto(data, destination)
-            stats["multicast_data"] += 1
+            stream.sendto(data, destination)
+            stats[data_counter] += 1
 
         def serve_until(deadline):
             # Poll once even when unpaced so a busy sender can still serve repairs.
@@ -76,7 +84,7 @@ def send(args):
                     return
 
         sequence = 1
-        multicast.sendto(Packet(args.session, sequence, 0).encode(), destination)
+        stream.sendto(Packet(args.session, sequence, 0).encode(), destination)
         for messages in batches(read_binaryfile(source, args.limit),
                                 args.payload_bytes, args.packet_messages):
             data = Packet(args.session, sequence, len(messages), messages).encode()
@@ -112,7 +120,7 @@ def send(args):
         terminal = Packet(args.session, sequence, END).encode()
         deadline = monotonic() + args.grace
         while True:
-            multicast.sendto(terminal, destination)
+            stream.sendto(terminal, destination)
             serve_until(min(deadline, monotonic() + 0.1))
             if monotonic() >= deadline:
                 break
@@ -120,13 +128,15 @@ def send(args):
 
 
 def receive(args):
-    counters = dict(multicast_packets=0, malformed_packets=0, foreign_session_packets=0,
+    data_counter = "unicast_packets" if args.unicast else "multicast_packets"
+    counters = dict(malformed_packets=0, foreign_session_packets=0,
                     repair_requests=0, repair_packets=0)
+    counters[data_counter] = 0
     # A failed run must not publish an incomplete BinaryFILE handoff.
     temp_path = None
-    with (multicast_receiver(args) as multicast,
+    with (data_receiver(args) as stream,
           socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as repair):
-        sockets = [multicast]
+        sockets = [stream]
         if args.request_host is not None:
             repair.bind((args.interface, 0))
             repair.connect((args.request_host, args.request_port))
@@ -158,10 +168,10 @@ def receive(args):
                         try:
                             raw = sock.recv(MAX_UDP_PAYLOAD)
                         except ConnectionRefusedError:
-                            # A late ICMP response does not invalidate the multicast stream.
+                            # A late ICMP response does not invalidate the data stream.
                             continue
-                        unicast = sock is repair
-                        counters["repair_packets" if unicast else "multicast_packets"] += 1
+                        is_repair = sock is repair
+                        counters["repair_packets" if is_repair else data_counter] += 1
                         try:
                             packet = Packet.decode(raw)
                         except ValueError:
@@ -172,7 +182,7 @@ def receive(args):
                             continue
                         progress = state.next_sequence, state.high_water, state.final_sequence
                         had_gap = bool(state.missing)
-                        state.ingest(packet, repair=unicast)
+                        state.ingest(packet, repair=is_repair)
                         now = monotonic()
                         if progress != (state.next_sequence, state.high_water, state.final_sequence):
                             last_progress = now
@@ -227,12 +237,14 @@ def main():
     sender = commands.add_parser("send")
     receiver = commands.add_parser("receive")
     for command in (sender, receiver):
-        command.add_argument("--group", type=group_address, default=DEFAULT_GROUP)
+        command.add_argument("--group", type=group_address)
+        command.add_argument("--unicast", action="store_true")
         command.add_argument("--port", type=integer(1, 65535), default=DEFAULT_PORT)
         command.add_argument("--interface", type=address, default=DEFAULT_INTERFACE)
         command.add_argument("--session", type=session_bytes, default=DEFAULT_SESSION)
         command.add_argument("--request-port", type=integer(1, 65535), default=DEFAULT_REQUEST_PORT)
     sender.add_argument("input", type=Path)
+    sender.add_argument("--dest", type=address)
     sender.add_argument("--limit", type=integer(1, (1 << 64) - 2))
     sender.add_argument("--payload-bytes", type=integer(HEADER.size + 3, MAX_UDP_PAYLOAD),
                         default=DEFAULT_PAYLOAD)
@@ -248,6 +260,18 @@ def main():
     receiver.add_argument("--retry-interval", type=seconds, default=0.05)
     receiver.add_argument("--window-messages", type=integer(1, 1_000_000), default=32768)
     args = parser.parse_args()
+    if args.unicast and args.group is not None:
+        parser.error("--group cannot be used with --unicast")
+    args.group = args.group or DEFAULT_GROUP
+    if args.command == "send":
+        if args.unicast and args.dest is None:
+            parser.error("send --unicast requires --dest")
+        if args.dest is not None:
+            if not args.unicast:
+                parser.error("--dest requires --unicast")
+            destination = ipaddress.IPv4Address(args.dest)
+            if destination.is_multicast or destination.is_unspecified or args.dest == "255.255.255.255":
+                parser.error("--dest must be a unicast address")
     if args.command == "send" and args.drop_sequence is not None:
         if args.drop_sequence == args.swap_sequence:
             parser.error("drop and swap sequences must differ")

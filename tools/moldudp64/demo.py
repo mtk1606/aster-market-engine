@@ -1,4 +1,4 @@
-"""Run the two-receiver synthetic loopback demo and verify both Aster snapshots."""
+"""Run a synthetic MoldUDP64 loopback demo and verify Aster snapshots."""
 
 import argparse
 import json
@@ -46,7 +46,7 @@ def snapshot(command):
 def wait_until_joined(proc, name):
     ready = select.select([proc.stderr], [], [], 5)[0]
     require(ready and proc.stderr.readline().strip() == "READY",
-            f"receiver {name} failed to join multicast")
+            f"receiver {name} did not become ready")
 
 
 def verify_unrecovered_tail(replay, original, network, directory):
@@ -76,13 +76,17 @@ def verify_unrecovered_tail(replay, original, network, directory):
     print("PASS: unrecovered tail reported and existing output preserved")
 
 
-def run(binary, directory):
+def run(binary, directory, unicast=False):
     original = directory / "original.itch"
     original.write_bytes(sample())
-    multicast_port, request_port = port(), port()
-    while multicast_port == request_port:
+    data_port, request_port = port(), port()
+    while data_port == request_port:
         request_port = port()
-    network = ["--port", str(multicast_port), "--request-port", str(request_port)]
+    network = ["--port", str(data_port), "--request-port", str(request_port)]
+    if unicast:
+        network += ["--unicast"]
+    destination = ["--dest", DEFAULT_INTERFACE] if unicast else []
+    receiver_names = ("one",) if unicast else ("one", "two")
     replay = [sys.executable, str(CLI)]
     receivers = []
     # Validate both actual snapshots against the known synthetic fixture as well as each other.
@@ -92,7 +96,7 @@ def run(binary, directory):
             expected)
     require(expected["bid4"] == 10006 and expected["bid_shares"] == 6, expected)
     try:
-        for name in ("one", "two"):
+        for name in receiver_names:
             output = directory / f"receiver-{name}.itch"
             proc = subprocess.Popen(
                 [*replay, "receive", str(output), *network, "--request-host", DEFAULT_INTERFACE],
@@ -101,7 +105,7 @@ def run(binary, directory):
             receivers.append((proc, output))
             wait_until_joined(proc, name)
         sent = subprocess.run(
-            [*replay, "send", str(original), *network, "--packet-messages", "2",
+            [*replay, "send", str(original), *network, *destination, "--packet-messages", "2",
              "--drop-sequence", "1", "--swap-sequence", "3"],
             capture_output=True, text=True, timeout=10,
         )
@@ -127,13 +131,17 @@ def run(binary, directory):
             if proc.poll() is None:
                 proc.kill()
             proc.communicate()
-    print("PASS: two identical BinaryFILE handoffs and Aster snapshots")
-    verify_unrecovered_tail(replay, original, network, directory)
+    if unicast:
+        print("PASS: unicast drop and swap recovered, BinaryFILE and Aster snapshots identical")
+    else:
+        print("PASS: two identical BinaryFILE handoffs and Aster snapshots")
+        verify_unrecovered_tail(replay, original, network, directory)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("aster_replay", type=Path, help="built aster-replay executable")
+    parser.add_argument("--unicast", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="aster-moldudp64-") as temp:
-        run(args.aster_replay.resolve(), Path(temp))
+        run(args.aster_replay.resolve(), Path(temp), args.unicast)

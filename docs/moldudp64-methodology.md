@@ -63,3 +63,31 @@ The receiver writes only contiguous messages. It publishes the handoff with an a
 The functional validation ran inside an x86-64 Linux executor reporting an Intel Xeon Platinum 8573C, Debian 13, Linux 6.18.57, GNU C++ 14.2.0, CMake 4.4.5 and Python 3.12.14. Sender and receivers used the same loopback interface. The skipped and swapped datagrams were software injections in the sender. This topology exercised framing, UDP multicast delivery, unicast recovery, output ordering and Aster book equivalence. It provided no dedicated host, external NIC, hardware timestamps, real trading-day transport run, throughput or latency result. The scenario counts are properties of the synthetic experiment and provide no estimate of natural packet loss.
 
 For a physical-network experiment, use a dedicated sender and receiver on an isolated switch or direct link. Record the exact input SHA-256, commit, sender and receiver commands, CPU and core affinity, OS and kernel, NIC and driver, link speed, switch or direct-link topology, MTU, socket buffer settings and timestamp source. Record run duration and repeat the same load and fault pattern across trials. Report the sender and receiver JSON, any relevant kernel and NIC UDP drop counters and the Aster correctness comparison. Keep configured sender pacing, observed delivery and repair outcomes, and offline book processing as separate measurements. For one-way latency, first establish synchronized clocks and a defined send-to-receive timestamp boundary. Production latency and equivalence to a colocated Nasdaq feed-handler are outside this experiment.
+
+## Two hosts (unicast)
+
+Run one sender and one receiver in a shared subnet using private IPv4 addresses and
+the six-message generated fixture. The [VM walkthrough](../tools/moldudp64/cloud/README.md)
+includes setup, exact role commands, and output checks. To run the replay CLI directly
+for the injected-drop-and-swap case, start the receiver and wait for `READY`.
+
+```bash
+# Receiver
+python3 tools/moldudp64/replay.py receive /tmp/aster-recovered.itch \
+  --unicast --interface "$RECEIVER_IP" --request-host "$SENDER_IP" \
+  --port 31640 --request-port 31641 --session ASTERDEMO1
+
+# Sender, with the synthetic generator output at /tmp/original.itch
+python3 tools/moldudp64/replay.py send /tmp/original.itch \
+  --unicast --interface "$SENDER_IP" --dest "$RECEIVER_IP" \
+  --port 31640 --request-port 31641 --session ASTERDEMO1 \
+  --packet-messages 2 --drop-sequence 1 --swap-sequence 3
+```
+
+The receiver binds directly to its private IPv4 and port. Recovery still uses
+unicast requests to the sender. Compare hashes, message counts, and Aster
+validation on the recovered file. The separately timed sender and receiver
+commands include startup, and the sender includes its configured repair grace
+interval. Any EC2 figures describe the named shared instance type and the
+particular synthetic run. They do not measure production feed latency or
+maximum throughput. Local loopback tests and two-host EC2 runs are distinct.
