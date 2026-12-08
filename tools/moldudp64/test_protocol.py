@@ -1,9 +1,13 @@
 import io
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from protocol import (
     DEFAULT_SESSION, END, MAX_SEQUENCE, Assembly, Packet, batches, block,
-    encode_request, read_binaryfile, recovery_response,
+    copy_prefix, count_messages, encode_request, read_binaryfile, recovery_response,
 )
 
 SESSION = DEFAULT_SESSION.encode("ascii")
@@ -45,6 +49,45 @@ class FramingTest(unittest.TestCase):
                 list(read_binaryfile(io.BytesIO(malformed)))
         with self.assertRaises(ValueError):
             list(batches((b"ABC",), 24, 1))
+
+    def test_copy_prefix_limit_and_gzip(self):
+        framed = block(b"A") + block(b"BC") + block(b"DEF")
+        dest = io.BytesIO()
+        self.assertEqual(copy_prefix(io.BytesIO(framed), dest, 2), 2)
+        self.assertEqual(dest.getvalue(), block(b"A") + block(b"BC"))
+        self.assertEqual(list(read_binaryfile(io.BytesIO(dest.getvalue()))), [b"A", b"BC"])
+        whole = io.BytesIO()
+        self.assertEqual(copy_prefix(io.BytesIO(framed), whole), 3)
+        self.assertEqual(whole.getvalue(), framed)
+        with self.assertRaisesRegex(ValueError, "fewer than"):
+            copy_prefix(io.BytesIO(framed), io.BytesIO(), 4)
+        with self.assertRaisesRegex(ValueError, "no messages"):
+            copy_prefix(io.BytesIO(b""), io.BytesIO())
+        with self.assertRaisesRegex(ValueError, "gzip"):
+            copy_prefix(io.BytesIO(b"\x1f\x8brest"), io.BytesIO(), 1)
+        self.assertEqual(count_messages(io.BytesIO(framed), 2), 2)
+        self.assertEqual(count_messages(io.BytesIO(framed)), 3)
+
+    def test_slice_cli_writes_a_prefix(self):
+        framed = block(b"AA") + block(b"BBB") + block(b"C")
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "day.bin"
+            dest = directory / "prefix.bin"
+            source.write_bytes(framed)
+            script = Path(__file__).with_name("slice.py")
+            result = subprocess.run(
+                [sys.executable, str(script), str(source), str(dest), "2"],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(dest.read_bytes(), block(b"AA") + block(b"BBB"))
+            same = subprocess.run(
+                [sys.executable, str(script), str(source), str(source), "1"],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertNotEqual(same.returncode, 0)
+            self.assertTrue(source.read_bytes() == framed)
 
 
 class RecoveryTest(unittest.TestCase):
