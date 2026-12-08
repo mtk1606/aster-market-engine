@@ -68,8 +68,15 @@ For a physical-network experiment, use a dedicated sender and receiver on an iso
 
 Run one sender and one receiver in a shared subnet using private IPv4 addresses and
 the six-message generated fixture. The [VM walkthrough](../tools/moldudp64/cloud/README.md)
-includes setup, exact role commands, and output checks. To run the replay CLI directly
-for the injected-drop-and-swap case, start the receiver and wait for `READY`.
+includes setup, exact role commands, and output checks. The same walkthrough can
+replay an uncompressed TotalView-ITCH 5.0 BinaryFILE, or a prefix produced with
+`tools/moldudp64/slice.py`, on the two VMs. Locate 7 is the fixture's stock locate.
+The walkthrough checks a recorded file with `aster-replay --validate`. Fault
+injection still drops the packet at sequence 1 and swaps the packet at sequence 3.
+A faulted prefix longer than the default 32,768-message repair cache uses a cache
+and reorder window equal to the prefix length, up to 1,000,000 messages. To run
+the replay CLI directly for the injected-drop-and-swap case, start the receiver
+and wait for `READY`.
 
 ```bash
 # Receiver

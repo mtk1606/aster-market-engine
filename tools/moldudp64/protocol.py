@@ -88,6 +88,46 @@ def read_binaryfile(source, limit=None):
         yield payload
 
 
+def ensure_uncompressed(source):
+    """Reject a gzip member. Replay input is an uncompressed BinaryFILE."""
+    offset = source.tell()
+    magic = source.read(2)
+    source.seek(offset)
+    if magic == b"\x1f\x8b":
+        raise ValueError(
+            "input is gzip-compressed; decompress it to an uncompressed BinaryFILE first")
+
+
+def copy_prefix(source, dest, limit=None):
+    """Copy BinaryFILE messages from source to dest.
+
+    limit selects a leading prefix and requires at least that many messages.
+    Returns the number of messages written.
+    """
+    if limit is not None and limit < 1:
+        raise ValueError("message limit must be positive")
+    ensure_uncompressed(source)
+    count = 0
+    for payload in read_binaryfile(source, limit):
+        dest.write(block(payload))
+        count += 1
+    if count == 0:
+        raise ValueError("replay input contains no messages")
+    if limit is not None and count != limit:
+        raise ValueError(
+            f"recording has {count} messages, fewer than the requested {limit}")
+    return count
+
+
+def count_messages(source, limit=None):
+    """Count BinaryFILE messages, stopping after limit when one is given."""
+    ensure_uncompressed(source)
+    count = 0
+    for _ in read_binaryfile(source, limit):
+        count += 1
+    return count
+
+
 def batches(messages, budget, count_limit):
     batch = []
     size = HEADER.size
