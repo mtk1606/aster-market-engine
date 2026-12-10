@@ -23,6 +23,19 @@ if(BUILD_TESTING)
   add_executable(aster-tests tests/test_market.cpp)
   target_link_libraries(aster-tests PRIVATE aster)
   add_test(NAME aster-unit COMMAND aster-tests)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME aster-moldudp64-protocol
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/moldudp64/test_protocol.py)
+    foreach(transport multicast unicast)
+      set(transport_option)
+      if(transport STREQUAL "unicast")
+        set(transport_option --unicast)
+      endif()
+      add_test(NAME aster-moldudp64-${transport}
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/moldudp64/demo.py
+          $<TARGET_FILE:aster-replay> ${transport_option})
+    endforeach()
+  endif()
   add_test(NAME aster-fixture
     COMMAND ${CMAKE_COMMAND} -E env ASTER_BINARY=$<TARGET_FILE:aster-replay>
       python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py)
