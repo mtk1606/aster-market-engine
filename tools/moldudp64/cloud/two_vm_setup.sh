@@ -190,6 +190,15 @@ if [[ -n "$input_file" && "$repair_cache" -gt 32768 ]]; then
     cache_arg=(--cache-messages "$repair_cache")
     window_arg=(--window-messages "$repair_window")
 fi
+packet_interval=${PACKET_INTERVAL:-0.001}
+summary_arg=()
+rcvbuf_arg=()
+if [[ -n "${MOLDUDP64_SUMMARY_JSON:-}" ]]; then
+    summary_arg=(--summary-json "$MOLDUDP64_SUMMARY_JSON")
+fi
+if [[ -n "${MOLDUDP64_RCVBUF:-}" ]]; then
+    rcvbuf_arg=(--rcvbuf "$MOLDUDP64_RCVBUF")
+fi
 report="$report_dir/$role-$scenario.txt"
 [[ -z "$input_file" ]] || report="$report_dir/$role-$scenario-recording.txt"
 {
@@ -221,7 +230,7 @@ report="$report_dir/$role-$scenario.txt"
     if [[ "$role" == receiver ]]; then
         time python3 tools/moldudp64/replay.py receive "$recovered" "${common[@]}" \
             --interface "$receiver_ip" --request-host "$sender_ip" --timeout 90 \
-            "${window_arg[@]}" || status=$?
+            "${window_arg[@]}" "${summary_arg[@]}" "${rcvbuf_arg[@]}" || status=$?
         printf 'replay_exit=%s\n' "$status"
         if ((status == 0)); then
             sha256sum "$recovered" | awk '{print "output_sha256=" $1}'
@@ -245,7 +254,8 @@ report="$report_dir/$role-$scenario.txt"
     else
         time python3 tools/moldudp64/replay.py send "$original" "${common[@]}" \
             --interface "$sender_ip" --dest "$receiver_ip" --packet-messages 2 \
-            "${injection[@]}" "${cache_arg[@]}" || status=$?
+            --packet-interval "$packet_interval" "${injection[@]}" "${cache_arg[@]}" \
+            "${summary_arg[@]}" || status=$?
         printf 'replay_exit=%s\n' "$status"
     fi
     exit "$status"

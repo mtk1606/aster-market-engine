@@ -174,6 +174,10 @@ def recovery_response(data, session, cache, budget):
     return Packet(session, first, len(messages), tuple(messages)).encode()
 
 
+class ReorderWindowExceeded(ValueError):
+    pass
+
+
 class Assembly:
     def __init__(self, session, output, window):
         self.session = session
@@ -185,6 +189,7 @@ class Assembly:
         self.final_sequence = None
         self.pending = {}
         self.gap_events = 0
+        self.gap_messages_observed = 0
         self.first_gap = None
         self.out_of_order_packets = 0
         self.duplicate_messages = 0
@@ -210,6 +215,7 @@ class Assembly:
             self.multicast_high = max(self.multicast_high, end)
         if packet.sequence > max(self.high_water, self.next_sequence):
             self.gap_events += 1
+            self.gap_messages_observed += packet.sequence - max(self.high_water, self.next_sequence)
             if self.first_gap is None:
                 self.first_gap = [max(self.high_water, self.next_sequence), packet.sequence]
         self.high_water = max(self.high_water, end)
@@ -220,7 +226,7 @@ class Assembly:
                 self.duplicate_messages += 1
                 continue
             if sequence - self.next_sequence >= self.window:
-                raise ValueError("receiver reorder window exceeded")
+                raise ReorderWindowExceeded("receiver reorder window exceeded")
             self.pending[sequence] = payload
             self.recovered_messages += int(repair)
             while self.next_sequence in self.pending:

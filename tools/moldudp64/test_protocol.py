@@ -1,4 +1,7 @@
 import io
+import json
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -143,6 +146,91 @@ class RecoveryTest(unittest.TestCase):
             state.ingest(Packet(b"DIFFERENT1", 1, 0))
         with self.assertRaisesRegex(ValueError, "window exceeded"):
             state.ingest(Packet(SESSION, 3, 1, (b"A",)))
+
+
+class ReplaySummaryTest(unittest.TestCase):
+    cli = [sys.executable, str(Path(__file__).with_name("replay.py"))]
+
+    def receiver(self, directory, port):
+        summary = directory / "receive.json"
+        output = directory / "received.bin"
+        proc = subprocess.Popen(
+            [*self.cli, "receive", str(output), "--unicast", "--port", str(port),
+             "--window-messages", "2", "--timeout", "2", "--rcvbuf", "4096",
+             "--summary-json", str(summary)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+
+        self.addCleanup(stop)
+        self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+        self.assertEqual(proc.stderr.readline().strip(), "READY")
+        return proc, summary, output
+
+    def test_sender_and_receiver_write_opt_in_summary(self):
+        from demo import port
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "source.bin"
+            source.write_bytes(block(b"A") + block(b"B"))
+            data_port, repair_port = port(), port()
+            while data_port == repair_port:
+                repair_port = port()
+            receiver, receive_summary, output = self.receiver(directory, data_port)
+            send_summary = directory / "send.json"
+            sent = subprocess.run(
+                [*self.cli, "send", str(source), "--unicast", "--dest", "127.0.0.1",
+                 "--port", str(data_port), "--request-port", str(repair_port),
+                 "--grace", "0", "--packet-interval", "0", "--summary-json", str(send_summary)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            stdout, stderr = receiver.communicate(timeout=5)
+            self.assertEqual(receiver.returncode, 0, stderr)
+            self.assertEqual(output.read_bytes(), source.read_bytes())
+            tx, rx = (json.loads(path.read_text()) for path in (send_summary, receive_summary))
+            self.assertEqual(json.loads(sent.stderr), tx)
+            self.assertEqual(json.loads(stderr), rx)
+            self.assertNotIn("elapsed_seconds", json.loads(sent.stdout))
+            self.assertNotIn("elapsed_seconds", json.loads(stdout))
+            self.assertEqual((tx["messages_offered"], tx["messages_sent"], tx["data_packets_sent"]), (2, 2, 1))
+            self.assertGreater(tx["data_send_seconds"], 0)
+            self.assertLessEqual(tx["data_send_seconds"], tx["elapsed_seconds"])
+            self.assertGreaterEqual(tx["send_calls_seconds"], tx["data_send_seconds"])
+            self.assertEqual((rx["messages_received"], rx["messages_written"], rx["data_packets_received"]), (2, 2, 1))
+            self.assertEqual(rx["rcvbuf_requested"], 4096)
+            self.assertGreaterEqual(rx["rcvbuf_effective"], rx["rcvbuf_requested"])
+            self.assertEqual((rx["unrecovered_messages"], rx["gap_events"], rx["duplicates"]), (0, 0, 0))
+            for summary in (tx, rx):
+                self.assertAlmostEqual(summary["messages_per_second"] * summary["elapsed_seconds"], 2)
+                self.assertAlmostEqual(summary["packets_per_second"] * summary["elapsed_seconds"], 1)
+
+    def test_window_overflow_preserves_output_and_emits_numbers(self):
+        from demo import port
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            data_port = port()
+            receiver, summary_file, output = self.receiver(directory, data_port)
+            output.write_bytes(b"previous file")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(Packet(SESSION, 4, 1, (b"D",)).encode(), ("127.0.0.1", data_port))
+            _, stderr = receiver.communicate(timeout=5)
+            self.assertEqual(receiver.returncode, 1, stderr)
+            self.assertIn("receiver reorder window exceeded", stderr)
+            summary = json.loads(summary_file.read_text())
+            self.assertTrue(summary["window_exceeded"])
+            self.assertFalse(summary["complete"])
+            self.assertEqual(summary["status"], "failed")
+            self.assertEqual(summary["messages_received"], 1)
+            self.assertEqual(summary["gap_messages_observed"], 3)
+            self.assertEqual(summary["observed_unrecovered"], 4)
+            self.assertIsNone(summary["unrecovered_messages"])
+            self.assertEqual(output.read_bytes(), b"previous file")
 
 
 if __name__ == "__main__":

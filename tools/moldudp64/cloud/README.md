@@ -11,7 +11,7 @@ Name the instances `aster-sender` and `aster-receiver`. A shared security group 
 Connect to both using the EC2 console's Connect instructions. From each shell, install Git to clone the repository if needed. On Ubuntu use `sudo apt-get update && sudo apt-get install -y git`; on Amazon Linux use `sudo dnf install -y git`.
 
 ```bash
-git clone --branch codex/moldudp64-replay https://github.com/mtk1606/aster-market-engine.git
+git clone https://github.com/mtk1606/aster-market-engine.git
 cd aster-market-engine
 tools/moldudp64/cloud/two_vm_setup.sh setup
 ```
@@ -85,3 +85,117 @@ Recording reports are `receiver-clean-recording.txt`, `sender-clean-recording.tx
 From your own machine, copy `~/aster-market-engine/results/moldudp64/*.txt` from each host with `scp`, using its public IPv4 and the same SSH key and login as in step 2. The filenames contain the role and scenario. A recorded-session run adds `-recording` before `.txt`. Once you confirm you have the reports, terminate the two instances from the EC2 console. [EC2 termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/terminating-instances.html)
 
 Return the text files for the results table and email draft. Keep any SSH key files private, and do not send the recording or the prefix. If instance type shows `unavailable`, supply the type displayed in the EC2 console.
+
+## Unpaced run
+
+The default replay still waits 1 ms per packet and keeps its original output.
+For a load test, set `PACKET_INTERVAL=0` on the sender. Set
+`MOLDUDP64_SUMMARY_JSON` on each host to save its benchmark summary. On the
+receiver, leave `MOLDUDP64_RCVBUF` unset for the kernel default or set it to a
+requested socket buffer in bytes. The summary reports the kernel-returned
+value separately. Linux doubles the accepted `SO_RCVBUF` request for
+bookkeeping and can clamp the request to `net.core.rmem_max`.
+[Linux socket documentation](https://www.man7.org/linux/man-pages/man7/socket.7.html)
+
+Use the same recorded prefix, instance types, placement, and packet size in all
+four cells. This walkthrough uses a million messages and two messages per data
+packet. Set the addresses
+as in step 2. Run these commands on the computer holding the recording and in
+both existing VM checkouts before the experiment:
+
+```bash
+git pull --ff-only
+git rev-parse HEAD
+```
+
+Use the same reported commit on all three machines. On the computer with the
+recording, make the slice and copy it to both VMs as in step 4:
+
+```bash
+python3 tools/moldudp64/slice.py /path/to/day.itch "$HOME/aster-unpaced-1000000.itch" 1000000
+sha256sum "$HOME/aster-unpaced-1000000.itch"
+```
+
+Build with `tools/moldudp64/cloud/two_vm_setup.sh setup` on both VMs. Install
+`sysstat` and `iproute2` using your distro's package manager if `mpstat` or
+`nstat` is missing. Verify the slice hash on both machines. Before running the
+8 MiB cells, use this on the receiver if its current limit is lower:
+
+```bash
+sysctl net.core.rmem_max net.core.rmem_default
+sudo sysctl -w net.core.rmem_max=8388608
+```
+
+Run one cell at a time, using the same row on both VMs.
+
+| `CELL` | `INTERVAL` on sender | `BUFFER` on receiver |
+|---|---:|---:|
+| paced-default | 0.001 | empty |
+| unpaced-default | 0 | empty |
+| paced-8m | 0.001 | 8388608 |
+| unpaced-8m | 0 | 8388608 |
+
+On **both** hosts set `ROLE` to `receiver` or `sender`, and set the other
+variables for the current cell. For example, for the first receiver run:
+
+```bash
+ROLE=receiver
+CELL=paced-default
+INTERVAL=0.001
+BUFFER=
+SLICE="$HOME/aster-unpaced-1000000.itch"
+OUT="$HOME/aster-benchmark/$CELL/$ROLE"
+mkdir -p "$OUT"
+nstat -az UdpRcvbufErrors UdpInErrors > "$OUT/udp-before.txt"
+LC_ALL=C mpstat -P ALL 1 > "$OUT/cpu.txt" &
+MONITOR=$!
+```
+
+Run this on the **receiver** first and wait for `READY`:
+
+```bash
+MOLDUDP64_RCVBUF="$BUFFER" MOLDUDP64_SUMMARY_JSON="$OUT/receiver.json" \
+  tools/moldudp64/cloud/two_vm_setup.sh receiver "$RECEIVER_IP" "$SENDER_IP" clean "$SLICE"
+```
+
+Run this on the **sender** after `READY`:
+
+```bash
+PACKET_INTERVAL="$INTERVAL" MOLDUDP64_SUMMARY_JSON="$OUT/sender.json" \
+  tools/moldudp64/cloud/two_vm_setup.sh sender "$RECEIVER_IP" "$SENDER_IP" clean "$SLICE"
+```
+
+When **both** commands have returned, including a receiver window failure,
+run this on each host before changing cells:
+
+```bash
+nstat -az UdpRcvbufErrors UdpInErrors > "$OUT/udp-after.txt"
+kill -INT "$MONITOR"
+wait "$MONITOR" || true
+cp "results/moldudp64/$ROLE-clean-recording.txt" "$OUT/replay.txt"
+```
+
+Copy back the `aster-benchmark` text and JSON files from both hosts. Subtract
+each host's before counters from its after counters. `UdpInErrors` can include
+`UdpRcvbufErrors`, so report the two deltas separately. Receiver sequence gaps
+can include reordering. Kernel buffer drops come from the UDP counters.
+
+The sender's rates use transmitted data messages and packets, with elapsed time
+from data-loop entry to its exit, excluding the final repair grace. Send-call
+time is reported for data calls and for all sends. Receiver message rates count
+decoded matching-session messages including repair payloads and duplicates.
+Receiver packet rates count data-stream payload datagrams and exclude repair and
+control datagrams. The receiver clock starts at the first matching-session
+datagram and stops when the receive loop completes or fails. A reorder-window
+failure remains a failed run, and the receiver still writes the summary.
+`observed_unrecovered` counts messages missing from the assembled range,
+including any received messages rejected by the window. Without an end marker,
+the full session's `unrecovered_messages` is null. A failed receiver's rates
+cover only the interval before it stopped.
+
+A positive receiver `UdpRcvbufErrors` delta on otherwise quiet hosts shows
+receiver-buffer saturation for that test configuration. A full sender core,
+a clean receiver, and spare receiver CPU support a sender-bound result.
+Use the per-core samples during the data phase. If a burst is shorter than
+the sampling interval or the evidence is mixed, report the outcome as
+inconclusive.
