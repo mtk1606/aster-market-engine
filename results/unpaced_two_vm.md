@@ -1,26 +1,101 @@
 # MoldUDP64 unpaced replay results
 
-## Two AWS VMs
+## Two AWS VMs, December 11, 2026
 
-The EC2 matrix has not run. The December 1 six-message EC2 check covered
-correctness on two `t3.micro` instances. No instance type has been measured
-for the load matrix.
+**One unpaced sender saturated the default UDP receive buffer on one EC2 receiver.** The receiver recorded 129 kernel receive-buffer errors and stopped at its 32,768-message reorder limit. With an 8 MiB buffer request, the receiver completed without observed drops at 176,167 messages/s. Both hosts had a vCPU reach 100% in the same one-second samples in the larger-buffer run. These measurements establish default-buffer saturation and clean replay with the larger buffer on this setup. They leave the maximum loss-free rate and the limiting side in the larger-buffer run undetermined.
 
-| Cell | Packet interval | Requested receive buffer | Instance types | Result |
-|---|---:|---:|---|---|
-| paced-default | 0.001 s | Kernel default | Pending | Not run |
-| unpaced-default | 0 s | Kernel default | Pending | Not run |
-| paced-8m | 0.001 s | 8,388,608 bytes | Pending | Not run |
-| unpaced-8m | 0 s | 8,388,608 bytes | Pending | Not run |
+Both hosts were AWS EC2 `t3.micro` instances in one subnet in `us-east-2c` (Ohio), running Ubuntu 26.04.1 LTS, Linux `7.0.0-1018-aws`, two x86-64 vCPUs on Intel Xeon Platinum 8259CL, Python 3.14.4 and GCC 15.2.0. The `ens5` MTU was 9001. Tested revision: [`ad7f21a`](https://github.com/mtk1606/aster-market-engine/commit/ad7f21a6f52c0eb7671dbbbfb2eca97dd71020c2). Each cell ran once on the same pair. The first 1,000,000 messages of the January 30, 2019 Nasdaq recording occupied 28,964,439 bytes. The slice SHA-256 was `d67509e00b1fb169eaa8227a4509d90e829fcbc03dcc85b4e06e10727529a807`. The sender used two messages per data datagram, with no deliberate loss or reordering.
 
-**Can one sender load one receiver?** One unpaced sender filled the receive
-buffer on the same machine. The two-VM result is unknown. For each EC2 cell,
-record instance type and effective socket buffer, both summaries, both hosts'
-per-core CPU samples, and both hosts' UDP counter deltas. A positive receiver
-`UdpRcvbufErrors` delta on otherwise quiet hosts shows receiver-buffer saturation.
-A pinned sender core with clean receiver counters and spare receiver CPU
-supports a sender-bound conclusion. Compare rates alongside the drop and repair
-counts, even when the output is byte-identical.
+| Run | Pacing per packet | Requested / effective receive buffer | Sender data time (s) | Sender msg/s / packets/s | Receiver elapsed (s) | Receiver msg/s / packets/s |
+|---|---:|---|---:|---:|---:|---:|
+| Paced, default | 1 ms | Default / 212,992 B | 565.819 | 1,767.4 / 883.7 | 565.818 | 1,767.4 / 883.7 |
+| Unpaced, default | 0 | Default / 212,992 B | 5.867 | 170,434.0 / 85,217.0 | 0.191 | 179,149.2 / 89,359.9 |
+| Paced, 8 MiB | 1 ms | 8 MiB / 16 MiB | 565.236 | 1,769.2 / 884.6 | 565.236 | 1,769.2 / 884.6 |
+| Unpaced, 8 MiB | 0 | 8 MiB / 16 MiB | 5.676 | 176,177.2 / 88,088.6 | 5.676 | 176,166.7 / 88,083.4 |
+
+The sender submitted 1,000,000 messages in 500,000 data datagrams in every run. Sender elapsed excludes the final repair grace. Receiver elapsed starts at the first matching-session packet and includes repair activity until completion or failure. Receiver message rates include repair payloads, and packet rates count data-stream payload datagrams. The default-buffer unpaced receiver rate covers only the 0.191 s before its exit.
+
+| Run | Sender send-call time, data / all (s) | Receiver data packets | Messages received / assembled | Gap events / messages in gaps | Repair requests / recovered messages | Duplicates / session unrecovered | Sender / receiver exit | Output |
+|---|---:|---:|---:|---:|---:|---|---:|---|
+| Paced, default | 6.683 / 6.683 | 500,000 | 1,000,000 / 1,000,000 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | Byte-identical, validated |
+| Unpaced, default | 1.687 / 1.687 | 17,063 | 34,208 / 1,614 | 11 / 258 | 3 / 82 | 0 / unknown | 0 / 1 | Reorder window exceeded |
+| Paced, 8 MiB | 6.547 / 6.547 | 500,000 | 1,000,000 / 1,000,000 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | Byte-identical, validated |
+| Unpaced, 8 MiB | 1.672 / 1.673 | 500,000 | 1,000,000 / 1,000,000 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | Byte-identical, validated |
+
+The failed receiver had 178 unrecovered messages within the range it observed before exiting. It never saw the end marker, so the full-session unrecovered count is unknown. The gap count and the kernel errors count different things. The three completed outputs had the input SHA-256 and Aster snapshot digest `5af5c91802acbdae`.
+
+### Kernel counters and CPU
+
+| Run | Sender UdpInErrors / UdpRcvbufErrors | Receiver UdpInErrors / UdpRcvbufErrors | Capture |
+|---|---|---|---|
+| Paced, default | 0→0 / 0→0 | 0→0 / 0→0 | After replay |
+| Unpaced, default | 0→0 / 0→0 | 0→129 / 0→129 | After replay |
+| Paced, 8 MiB | 0→0 / 0→0 | 129→129 / 129→129 | Delayed after SSH reconnect, before Run 4 |
+| Unpaced, 8 MiB | 0→0 / 0→0 | 129→129 / 129→129 | After replay |
+
+These are host-wide `nstat -az` counters. `UdpInErrors` includes the receive-buffer errors here. Count that rise once. The delayed snapshots in the paced 8 MiB cell show no counter increase even over the longer capture window.
+
+| Run | Selected one-second sample timestamps (UTC) | Sender vCPU 0 / 1 peak active % | Receiver vCPU 0 / 1 peak active % |
+|---|---|---:|---:|
+| Paced, default | 14:56:13–15:05:36 | 6.93 / 7.07 | 7.92 / 6.93 |
+| Unpaced, default | 15:21:36–15:21:39 | 78.22 / 100.00 | 17.35 / 1.15 |
+| Paced, 8 MiB | 15:24:35–15:33:58 | 8.18 / 7.00 | 7.77 / 7.84 |
+| Unpaced, 8 MiB | 18:25:03–18:25:06 | 0.00 / 100.00 | 100.00 / 0.99 |
+
+Peak active is the maximum of `%usr + %nice + %sys + %irq + %soft` on each vCPU in the selected samples. The windows approximate the sender data phase from the `mpstat` timestamps and send duration. They exclude long idle tails. The default-buffer receiver exited inside one sample, so its low one-second peak is diluted by time after exit. In the unpaced 8 MiB run, both sides reached 100% active in the same samples at 18:25:04 and 18:25:06 UTC. At 18:25:04 the sender vCPU 1 was 71.72% user, 24.24% system and 4.04% softirq. Receiver vCPU 0 was 75.76% user, 15.15% system and 9.09% softirq. Spare CPU on the receiver’s other vCPU does not establish spare capacity for this single receiver process.
+
+### Reproduce on EC2
+
+From an existing checkout on each host, start with `git pull --ff-only origin main` and confirm both hosts use the same revision. Prepare the slice on the machine with the uncompressed recording and copy the same file to both hosts.
+
+```bash
+git pull --ff-only origin main
+git rev-parse HEAD
+python3 tools/moldudp64/slice.py /path/to/day.itch "$HOME/aster-unpaced-1000000.itch" 1000000
+sha256sum "$HOME/aster-unpaced-1000000.itch"
+```
+
+On each host, run `tools/moldudp64/cloud/two_vm_setup.sh setup` and check the slice SHA-256. Set `RECEIVER_IP` and `SENDER_IP` to the hosts’ private IPv4 addresses, `ROLE` to the local role, and `SLICE="$HOME/aster-unpaced-1000000.itch"`. Set the following values for each cell in order.
+
+| CELL | INTERVAL | BUFFER (receiver) |
+|---|---:|---:|
+| paced-default | 0.001 | empty |
+| unpaced-default | 0 | empty |
+| paced-8m | 0.001 | 8388608 |
+| unpaced-8m | 0 | 8388608 |
+
+Before the two 8 MiB runs, raise receiver `net.core.rmem_max` to at least `8388608` if needed. For each cell do this on both hosts before starting the replay:
+
+```bash
+OUT="$HOME/aster-benchmark/$CELL/$ROLE"
+mkdir -p "$OUT"
+nstat -az UdpRcvbufErrors UdpInErrors > "$OUT/udp-before.txt"
+LC_ALL=C mpstat -P ALL 1 > "$OUT/cpu.txt" &
+MONITOR=$!
+```
+
+Start the receiver and wait for `READY`. Then start the sender in its own terminal.
+
+```bash
+# Receiver
+MOLDUDP64_RCVBUF="$BUFFER" MOLDUDP64_SUMMARY_JSON="$OUT/receiver.json" \
+  tools/moldudp64/cloud/two_vm_setup.sh receiver "$RECEIVER_IP" "$SENDER_IP" clean "$SLICE"
+
+# Sender
+PACKET_INTERVAL="$INTERVAL" MOLDUDP64_SUMMARY_JSON="$OUT/sender.json" \
+  tools/moldudp64/cloud/two_vm_setup.sh sender "$RECEIVER_IP" "$SENDER_IP" clean "$SLICE"
+```
+
+In each shell save its replay exit code immediately with `echo "$?" > "$OUT/exit-code.txt"`. After both roles return, capture the final counters on each host and archive the wrapper log before running the next cell:
+
+```bash
+nstat -az UdpRcvbufErrors UdpInErrors > "$OUT/udp-after.txt"
+kill -INT "$MONITOR"
+wait "$MONITOR" || true
+cp "results/moldudp64/$ROLE-clean-recording.txt" "$OUT/replay.txt"
+```
+
+The [Unpaced run walkthrough](../tools/moldudp64/cloud/README.md#unpaced-run) covers the two-VM setup and log collection.
 
 ## Same-machine measurement, December 10, 2026
 
@@ -58,7 +133,7 @@ datagrams. The two kernel counters overlap, so they are shown individually.
 Receiver timing includes the repair tail. Per-core CPU was not collected for the
 same-machine run.
 
-## Commands
+### Reproduce on loopback
 
 For the loopback runs, the slice path was `/tmp/aster-unpaced-data/slice.itch`
 and the wrapper used a Release build of Aster. Both instances of the wrapper
@@ -82,9 +157,3 @@ PACKET_INTERVAL="$INTERVAL" MOLDUDP64_SUMMARY_JSON=/tmp/sender.json \
 For a prefix from a local recording, generate it with
 `python3 tools/moldudp64/slice.py /path/to/day.itch /tmp/aster-unpaced-data/slice.itch 100000`.
 The original recording and slice stay outside Git.
-
-For Karsten's EC2 run, the [Unpaced run walkthrough](../tools/moldudp64/cloud/README.md#unpaced-run)
-starts with `git pull --ff-only` and includes the four parameter combinations,
-private-IP commands, `nstat` and `mpstat` collection, and the exact
-`slice.py` invocation. Run from a checkout of the branch that contains the
-benchmark changes.
