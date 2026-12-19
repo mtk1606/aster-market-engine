@@ -9,10 +9,13 @@ import select
 import socket
 import sys
 import tempfile
+from contextlib import nullcontext
 from collections import OrderedDict
 from pathlib import Path
 from time import monotonic, perf_counter
 
+from fullbusy import FullBusy
+from receiver_metrics import Metrics
 from protocol import (
     DEFAULT_GROUP, DEFAULT_INTERFACE, DEFAULT_PAYLOAD, DEFAULT_PORT,
     DEFAULT_REQUEST_PORT, DEFAULT_SESSION, END, HEADER, MAX_UDP_PAYLOAD,
@@ -59,7 +62,8 @@ def write_summary(path, elapsed, messages, packets, **fields):
                    messages_per_second=messages / elapsed if elapsed > 0 else None,
                    packets_per_second=packets / elapsed if elapsed > 0 else None)
     line = json.dumps(summary, sort_keys=True)
-    path.write_text(line + "\n", encoding="utf-8")
+    if path is not None:
+        path.write_text(line + "\n", encoding="utf-8")
     print(line, file=sys.stderr, flush=True)
 
 
@@ -192,6 +196,8 @@ def receive(args):
     messages_received = 0
     error = None
     window_exceeded = False
+    metrics = Metrics() if args.summary_json is not None or args.mode == "fullbusy" else None
+    finished = None
     with (data_receiver(args) as stream,
           socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as repair):
         sockets = [stream]
@@ -205,57 +211,66 @@ def receive(args):
             with tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False) as target:
                 temp_path = Path(target.name)
                 state = Assembly(args.session, target, args.window_messages)
-                print("READY", file=sys.stderr, flush=True)
-                last_progress = monotonic()
-                next_request = last_progress
-                while not state.complete:
-                    now = monotonic()
-                    deadline = last_progress + args.timeout
-                    if now >= deadline:
-                        raise TimeoutError("waiting for contiguous data or end of session timed out")
-                    if len(sockets) == 2 and state.missing:
-                        if now >= next_request:
-                            try:
-                                repair.send(state.request())
-                            except ConnectionRefusedError:
-                                pass
-                            else:
-                                counters["repair_requests"] += 1
-                            next_request = now + args.retry_interval
-                        deadline = min(deadline, next_request)
-                    ready, _, _ = select.select(sockets, [], [], max(0, deadline - monotonic()))
-                    for sock in ready:
-                        try:
-                            raw = sock.recv(MAX_UDP_PAYLOAD)
-                        except ConnectionRefusedError:
-                            # A late ICMP response does not invalidate the data stream.
-                            continue
-                        is_repair = sock is repair
-                        counters["repair_packets" if is_repair else data_counter] += 1
-                        try:
-                            packet = Packet.decode(raw)
-                        except ValueError:
-                            counters["malformed_packets"] += 1
-                            continue
-                        if packet.session != args.session:
-                            counters["foreign_session_packets"] += 1
-                            continue
-                        if args.summary_json is not None:
-                            if started is None:
-                                started = perf_counter()
-                            messages_received += len(packet.messages)
-                            data_packets_received += int(not is_repair and bool(packet.messages))
-                        progress = state.next_sequence, state.high_water, state.final_sequence
-                        had_gap = bool(state.missing)
-                        state.ingest(packet, repair=is_repair)
+                waiter = FullBusy(args.device, sockets) if args.mode == "fullbusy" else nullcontext()
+                with waiter as poller:
+                    print("READY", file=sys.stderr, flush=True)
+                    last_progress = monotonic()
+                    next_request = last_progress
+                    while not state.complete:
                         now = monotonic()
-                        if progress != (state.next_sequence, state.high_water, state.final_sequence):
-                            last_progress = now
-                        if state.missing and not had_gap:
-                            # Give a newly observed gap one retry interval to reorder naturally.
-                            next_request = now + args.retry_interval
-                        if state.complete:
-                            break
+                        deadline = last_progress + args.timeout
+                        if now >= deadline:
+                            raise TimeoutError("waiting for contiguous data or end of session timed out")
+                        if len(sockets) == 2 and state.missing:
+                            if now >= next_request:
+                                try:
+                                    repair.send(state.request())
+                                except ConnectionRefusedError:
+                                    pass
+                                else:
+                                    counters["repair_requests"] += 1
+                                next_request = now + args.retry_interval
+                            deadline = min(deadline, next_request)
+                        if poller is None:
+                            ready, _, _ = select.select(sockets, [], [], max(0, deadline - monotonic()))
+                        else:
+                            ready = poller.wait()
+                        for sock in ready:
+                            try:
+                                raw = sock.recv(MAX_UDP_PAYLOAD)
+                            except (ConnectionRefusedError, BlockingIOError):
+                                # A late ICMP response does not invalidate the data stream.
+                                continue
+                            is_repair = sock is repair
+                            counters["repair_packets" if is_repair else data_counter] += 1
+                            if poller is not None:
+                                poller.observe(sock)
+                            try:
+                                packet = Packet.decode(raw)
+                            except ValueError:
+                                counters["malformed_packets"] += 1
+                                continue
+                            if packet.session != args.session:
+                                counters["foreign_session_packets"] += 1
+                                continue
+                            if metrics:
+                                if started is None:
+                                    started = perf_counter()
+                                    metrics.begin_cpu()
+                                messages_received += len(packet.messages)
+                                data_packets_received += int(not is_repair and bool(packet.messages))
+                            progress = state.next_sequence, state.high_water, state.final_sequence
+                            had_gap = bool(state.missing)
+                            state.ingest(packet, repair=is_repair)
+                            now = monotonic()
+                            if progress != (state.next_sequence, state.high_water, state.final_sequence):
+                                last_progress = now
+                            if state.missing and not had_gap:
+                                # Give a newly observed gap one retry interval to reorder naturally.
+                                next_request = now + args.retry_interval
+                            if state.complete:
+                                break
+                    finished = perf_counter()
             os.replace(temp_path, args.output)
         except (OSError, ValueError) as exc:
             error = str(exc)
@@ -272,13 +287,15 @@ def receive(args):
                          duplicate_messages=state.duplicate_messages,
                          recovered_messages=state.recovered_messages), sort_keys=True,
                 ))
-                if args.summary_json is not None:
-                    elapsed = perf_counter() - started if started is not None else 0.0
+                if metrics:
+                    elapsed = (finished or perf_counter()) - started if started is not None else 0.0
                     # Past the observed high-water mark, losses cannot be
                     # inferred without the end-of-session sequence.
                     write_summary(
                         args.summary_json, elapsed, messages_received, data_packets_received,
-                        role="receiver", status="ok" if error is None else "failed",
+                        role="receiver", mode=args.mode, **metrics.finish(),
+                        napi_id=getattr(waiter, "napi_id", None),
+                        status="ok" if error is None else "failed",
                         error=error, window_exceeded=window_exceeded, complete=state.complete and error is None,
                         messages_received=messages_received, data_packets_received=data_packets_received,
                         messages_written=state.next_sequence - 1,
@@ -351,6 +368,8 @@ def main():
     sender.add_argument("--drop-sequence", type=integer(1, (1 << 64) - 2))
     sender.add_argument("--swap-sequence", type=integer(1, (1 << 64) - 2))
     receiver.add_argument("output", type=Path)
+    receiver.add_argument("--mode", choices=("blocking", "fullbusy"), default="blocking")
+    receiver.add_argument("--device", help="single-NAPI network device for fullbusy")
     receiver.add_argument("--request-host", type=address)
     receiver.add_argument("--rcvbuf", type=integer(1, (1 << 31) - 1),
                           help="request SO_RCVBUF in bytes for the data and repair sockets")
@@ -380,6 +399,8 @@ def main():
     if args.command == "send" and args.drop_sequence is not None:
         if args.drop_sequence == args.swap_sequence:
             parser.error("drop and swap sequences must differ")
+    if args.command == "receive" and (args.mode == "fullbusy") != bool(args.device):
+        parser.error("--device is required for fullbusy only")
     if args.command == "receive" and (args.timeout <= 0 or args.retry_interval <= 0):
         parser.error("timeout and retry interval must be positive")
     try:

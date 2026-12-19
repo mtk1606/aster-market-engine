@@ -1,13 +1,21 @@
+import contextlib
 import io
 import json
 import select
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import fullbusy
+import napi
+import napi_control
+import replay
+from demo import port
 from protocol import (
     DEFAULT_SESSION, END, MAX_SEQUENCE, Assembly, Packet, batches, block,
     copy_prefix, count_messages, encode_request, read_binaryfile, recovery_response,
@@ -148,6 +156,134 @@ class RecoveryTest(unittest.TestCase):
             state.ingest(Packet(SESSION, 3, 1, (b"A",)))
 
 
+class FullBusyTests(unittest.TestCase):
+    def test_invalid_modes(self):
+        for extra in (["--mode", "spin"], ["--mode", "fullbusy"], ["--device", "eth0"]):
+            with self.subTest(extra=extra), mock.patch.object(
+                    sys, "argv", ["replay", "receive", "out", *extra]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                replay.main()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_unsupported_ioctl_fails_before_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result"
+            out.write_bytes(b"original")
+            summary = Path(tmp) / "summary.json"
+            argv = ["replay", "receive", str(out), "--unicast", "--port", str(port()),
+                    "--mode", "fullbusy", "--device", "lo", "--summary-json", str(summary)]
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), mock.patch(
+                    "fullbusy.fcntl.ioctl", side_effect=OSError("unsupported")), \
+                    contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(replay.main(), 1)
+            self.assertNotIn("READY", stderr.getvalue())
+            self.assertEqual(out.read_bytes(), b"original")
+            record = json.loads(summary.read_text())
+            self.assertEqual(record["mode"], "fullbusy")
+            self.assertEqual(record["status"], "failed")
+            self.assertIn("ioctl", record["error"])
+
+    def test_readback_mismatch(self):
+        with mock.patch("fullbusy.fcntl.ioctl", return_value=bytes(8)), \
+                self.assertRaisesRegex(ValueError, "readback"):
+            fullbusy.configure(mock.Mock())
+
+    def test_preferred_polling_and_two_sockets(self):
+        data, repair = mock.Mock(), mock.Mock()
+        data.fileno.return_value, repair.fileno.return_value = 5, 6
+        data.getsockopt.return_value = 88
+        repair.getsockopt.return_value = 89
+        with mock.patch("fullbusy.select.epoll") as factory, \
+                mock.patch("fullbusy.fcntl.ioctl", return_value=fullbusy.PARAMS) as ioctl, \
+                mock.patch("napi.read", return_value=(88, napi.FULLBUSY)):
+            ep = factory.return_value
+            ep.fileno.return_value = 9
+            ep.poll.return_value = [(5, select.EPOLLIN), (6, select.EPOLLIN)]
+            with fullbusy.FullBusy("eth0", [data, repair]) as loop:
+                self.assertEqual(loop.wait(), [data, repair])
+                ep.poll.assert_called_once_with(0.001)
+                self.assertEqual(ep.register.call_count, 2)
+                self.assertEqual(ioctl.call_args_list, [
+                    mock.call(9, 0x40088A01, struct.pack("=IHBB", 1000, 64, 1, 0)),
+                    mock.call(9, 0x80088A02, bytes(8))])
+                loop.observe(data)
+                with self.assertRaisesRegex(ValueError, "NAPI ID"):
+                    loop.observe(repair)
+            ep.close.assert_called_once()
+
+    def test_fullbusy_loop_with_simulated_device(self):
+        # Real epoll, UDP and decoder. Loopback cannot demonstrate hardware polling.
+        class Stream(socket.socket):
+            def setsockopt(self, level, opt, value):
+                if opt != socket.SO_BINDTODEVICE:
+                    super().setsockopt(level, opt, value)
+
+            def getsockopt(self, level, opt):
+                return 88 if opt == fullbusy.INCOMING_ID else super().getsockopt(level, opt)
+
+        with tempfile.TemporaryDirectory() as tmp, Stream(socket.AF_INET, socket.SOCK_DGRAM) as stream:
+            stream.bind(("127.0.0.1", 0))
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                for packet in (Packet(SESSION, 1, 1, (b"A",)), Packet(SESSION, 2, END)):
+                    sender.sendto(packet.encode(), stream.getsockname())
+            out = Path(tmp) / "result"
+            summary = Path(tmp) / "summary.json"
+            argv = ["replay", "receive", str(out), "--unicast", "--mode", "fullbusy",
+                    "--device", "eth0", "--timeout", "1", "--summary-json", str(summary)]
+            with mock.patch.object(sys, "argv", argv), mock.patch("fullbusy.configure"), \
+                    mock.patch("replay.data_receiver", return_value=stream), \
+                    mock.patch("napi.read", return_value=(88, napi.FULLBUSY)), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(replay.main(), 0)
+            self.assertEqual(out.read_bytes(), block(b"A"))
+            record = json.loads(summary.read_text())
+            self.assertEqual(record["napi_id"], 88)
+            self.assertTrue(record["complete"])
+            self.assertEqual(record["mode"], "fullbusy")
+
+    def test_napi_controls(self):
+        row = {1: 7, 2: 88, 5: 100, 6: 5000000, 7: 0}
+        self.assertEqual(napi.attributes(b"".join(napi.attr(k, v) for k, v in row.items())), row)
+        with mock.patch("socket.if_nametoindex", return_value=7), \
+                mock.patch("napi.family_id", return_value=40), mock.patch("napi.request") as query:
+            query.return_value = [row]
+            self.assertEqual(napi.read("eth0"), (88, napi.FULLBUSY))
+            query.return_value = [row, row]
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                napi.read("eth0")
+            query.return_value = [{1: 7, 2: 88}]
+            with self.assertRaisesRegex(ValueError, "lacks"):
+                napi.read("eth0")
+
+    def test_restore_preserves_original(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("fullbusy.configure"), \
+                mock.patch("socket.if_nametoindex", return_value=7), \
+                mock.patch("napi.read", return_value=(88, (1, 2, 3))) as read, \
+                mock.patch("napi.apply") as apply:
+            root = Path(tmp)
+            napi_control.change("setup", "eth0", root)
+            apply.assert_called_with("eth0", 88, napi.FULLBUSY)
+            with self.assertRaises(FileExistsError):
+                napi_control.change("setup", "eth0", root)
+            read.return_value = (88, napi.FULLBUSY)
+            napi_control.change("restore", "eth0", root)
+            apply.assert_called_with("eth0", 88, [1, 2, 3])
+            self.assertFalse(list(root.iterdir()))
+
+    def test_host_metrics(self):
+        old = {"UdpInErrors": 7, "UdpRcvbufErrors": 6}
+        new = {"UdpInErrors": 9, "UdpRcvbufErrors": 7}
+        with mock.patch("receiver_metrics.udp", side_effect=[old, new]), \
+                mock.patch("receiver_metrics.cpu", side_effect=[
+                    {"cpu0": [0]*8}, {"cpu0": [2, 0, 0, 5, 0, 0, 3, 0]}]):
+            sample = replay.Metrics()
+            sample.begin_cpu()
+            report = sample.finish()
+            self.assertEqual(report["udp_delta"], {"UdpInErrors": 2, "UdpRcvbufErrors": 1})
+            self.assertEqual(report["cpu_active_pct"], {"cpu0": 50})
+
+
 class ReplaySummaryTest(unittest.TestCase):
     cli = [sys.executable, str(Path(__file__).with_name("replay.py"))]
 
@@ -171,7 +307,6 @@ class ReplaySummaryTest(unittest.TestCase):
         return proc, summary, output
 
     def test_sender_and_receiver_write_opt_in_summary(self):
-        from demo import port
 
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -201,6 +336,9 @@ class ReplaySummaryTest(unittest.TestCase):
             self.assertGreater(tx["data_send_seconds"], 0)
             self.assertLessEqual(tx["data_send_seconds"], tx["elapsed_seconds"])
             self.assertGreaterEqual(tx["send_calls_seconds"], tx["data_send_seconds"])
+            self.assertEqual(rx["mode"], "blocking")
+            self.assertIn("cpu_active_pct", rx)
+            self.assertIn("udp_delta", rx)
             self.assertEqual((rx["messages_received"], rx["messages_written"], rx["data_packets_received"]), (2, 2, 1))
             self.assertEqual(rx["rcvbuf_requested"], 4096)
             self.assertGreaterEqual(rx["rcvbuf_effective"], rx["rcvbuf_requested"])
@@ -210,7 +348,6 @@ class ReplaySummaryTest(unittest.TestCase):
                 self.assertAlmostEqual(summary["packets_per_second"] * summary["elapsed_seconds"], 1)
 
     def test_window_overflow_preserves_output_and_emits_numbers(self):
-        from demo import port
 
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

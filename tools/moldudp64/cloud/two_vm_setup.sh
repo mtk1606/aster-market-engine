@@ -191,6 +191,10 @@ if [[ -n "$input_file" && "$repair_cache" -gt 32768 ]]; then
     window_arg=(--window-messages "$repair_window")
 fi
 packet_interval=${PACKET_INTERVAL:-0.001}
+mode_arg=(--mode "${MOLDUDP64_MODE:-blocking}")
+if [[ -n "${MOLDUDP64_DEVICE:-}" ]]; then
+    mode_arg+=(--device "$MOLDUDP64_DEVICE")
+fi
 summary_arg=()
 rcvbuf_arg=()
 if [[ -n "${MOLDUDP64_SUMMARY_JSON:-}" ]]; then
@@ -230,7 +234,7 @@ report="$report_dir/$role-$scenario.txt"
     if [[ "$role" == receiver ]]; then
         time python3 tools/moldudp64/replay.py receive "$recovered" "${common[@]}" \
             --interface "$receiver_ip" --request-host "$sender_ip" --timeout 90 \
-            "${window_arg[@]}" "${summary_arg[@]}" "${rcvbuf_arg[@]}" || status=$?
+            "${mode_arg[@]}" "${window_arg[@]}" "${summary_arg[@]}" "${rcvbuf_arg[@]}" || status=$?
         printf 'replay_exit=%s\n' "$status"
         if ((status == 0)); then
             sha256sum "$recovered" | awk '{print "output_sha256=" $1}'
