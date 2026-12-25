@@ -280,7 +280,7 @@ def receive(args):
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
                 print(json.dumps(
-                    dict(counters, complete=state.complete, messages=state.next_sequence - 1,
+                    dict(counters, complete=state.complete and error is None, messages=state.next_sequence - 1,
                          gap_events=state.gap_events, first_gap=state.first_gap,
                          missing_messages=state.missing, end_sequence=state.final_sequence,
                          out_of_order_packets=state.out_of_order_packets,
@@ -295,6 +295,7 @@ def receive(args):
                         args.summary_json, elapsed, messages_received, data_packets_received,
                         role="receiver", mode=args.mode, **metrics.finish(),
                         napi_id=getattr(waiter, "napi_id", None),
+                        fullbusy=waiter.evidence() if args.mode == "fullbusy" else None,
                         status="ok" if error is None else "failed",
                         error=error, window_exceeded=window_exceeded, complete=state.complete and error is None,
                         messages_received=messages_received, data_packets_received=data_packets_received,

@@ -55,6 +55,14 @@ class Metrics:
         delta = None
         if self.before and after:
             delta = {k: after[k] - v if after[k] >= v else None for k, v in self.before.items()}
-        return dict(udp_before=self.before, udp_after=after, udp_delta=delta,
-                    cpu_active_pct=utilization(self.cores, cores) if cores else None,
+        warnings = []
+        if delta is None:
+            warnings.append("nstat UDP counters unavailable or incomplete")
+        elif None in delta.values():
+            warnings.append("UDP counter decreased during sampling")
+        active = utilization(self.cores, cores) if cores else None
+        if self.start is not None and (not active or None in active.values()):
+            warnings.append("per-core CPU samples unavailable or incomplete")
+        return dict(metric_warnings=warnings, udp_before=self.before, udp_after=after, udp_delta=delta,
+                    cpu_active_pct=active,
                     cpu_sample_seconds=duration)

@@ -12,8 +12,10 @@ import napi
 
 
 def change(action, device, directory=Path("/run")):
-    with select.epoll() as ep:
-        fullbusy.configure(ep)
+    # Restoring host settings must work even when epoll configuration fails.
+    if action != "restore":
+        with select.epoll() as ep:
+            fullbusy.configure(ep)
     index = socket.if_nametoindex(device)
     path = directory / f"aster-napi-{index}.json"
     identity, current = napi.read(device)
@@ -38,7 +40,8 @@ def change(action, device, directory=Path("/run")):
             raise ValueError("device or NAPI changed, refusing stale restore")
         if current not in (napi.FULLBUSY, tuple(saved["settings"])):
             raise ValueError("settings changed independently, refusing overwrite")
-        napi.apply(device, identity, saved["settings"])
+        if current != tuple(saved["settings"]):
+            napi.apply(device, identity, saved["settings"])
         path.unlink()
     print(f"{device} NAPI {identity}: {action} verified")
 
