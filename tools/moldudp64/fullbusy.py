@@ -30,7 +30,11 @@ class FullBusy:
     def __init__(self, device, sockets):
         self.device = device
         self.sockets = {s.fileno(): s for s in sockets}
-        self.seen = set()
+        self.roles = dict(zip(sockets, ("data", "repair")))
+        self.observed = {}
+        self.settings = None
+        self.epoll_verified = False
+        self.exit_verified = False
         self.ep = None
         self.napi_id = None
 
@@ -38,9 +42,10 @@ class FullBusy:
         self.ep = select.epoll()
         try:
             configure(self.ep)
-            self.napi_id, settings = napi.read(self.device)
-            if settings != napi.FULLBUSY:
-                raise ValueError(f"expected NAPI settings {napi.FULLBUSY}, got {settings}")
+            self.epoll_verified = True
+            self.napi_id, self.settings = napi.read(self.device)
+            if self.settings != napi.FULLBUSY:
+                raise ValueError(f"expected NAPI settings {napi.FULLBUSY}, got {self.settings}")
             for sock in self.sockets.values():
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
                                 self.device.encode() + b"\0")
@@ -54,14 +59,28 @@ class FullBusy:
     def wait(self):
         return [self.sockets[fd] for fd, _ in self.ep.poll(0.001)]
 
+    def check_id(self, sock):
+        actual = sock.getsockopt(socket.SOL_SOCKET, INCOMING_ID)
+        self.observed[sock] = actual
+        if actual != self.napi_id:
+            raise ValueError(f"fullbusy {self.roles[sock]} expected NAPI ID "
+                             f"{self.napi_id}, got {actual}")
+
     def observe(self, sock):
-        if sock not in self.seen:
-            actual = sock.getsockopt(socket.SOL_SOCKET, INCOMING_ID)
-            if actual != self.napi_id:
-                raise ValueError(f"fullbusy expected NAPI ID {self.napi_id}, got {actual}")
-            self.seen.add(sock)
+        if sock not in self.observed:
+            self.check_id(sock)
+
+    def evidence(self):
+        return dict(device=self.device, epoll_verified=self.epoll_verified,
+                    napi_settings=self.settings, exit_verified=self.exit_verified,
+                    socket_napi_ids={role: self.observed.get(sock)
+                                     for sock, role in self.roles.items()})
 
     def __exit__(self, kind, exc, traceback):
         self.ep.close()
-        if kind is None and napi.read(self.device) != (self.napi_id, napi.FULLBUSY):
-            raise ValueError("fullbusy NAPI configuration changed during replay")
+        if kind is None:
+            for sock in tuple(self.observed):
+                self.check_id(sock)
+            if napi.read(self.device) != (self.napi_id, napi.FULLBUSY):
+                raise ValueError("fullbusy NAPI configuration changed during replay")
+            self.exit_verified = True

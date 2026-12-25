@@ -200,7 +200,8 @@ class FullBusyTests(unittest.TestCase):
             ep = factory.return_value
             ep.fileno.return_value = 9
             ep.poll.return_value = [(5, select.EPOLLIN), (6, select.EPOLLIN)]
-            with fullbusy.FullBusy("eth0", [data, repair]) as loop:
+            with self.assertRaisesRegex(ValueError, "repair expected NAPI ID"), \
+                    fullbusy.FullBusy("eth0", [data, repair]) as loop:
                 self.assertEqual(loop.wait(), [data, repair])
                 ep.poll.assert_called_once_with(0.001)
                 self.assertEqual(ep.register.call_count, 2)
@@ -208,8 +209,9 @@ class FullBusyTests(unittest.TestCase):
                     mock.call(9, 0x40088A01, struct.pack("=IHBB", 1000, 64, 1, 0)),
                     mock.call(9, 0x80088A02, bytes(8))])
                 loop.observe(data)
-                with self.assertRaisesRegex(ValueError, "NAPI ID"):
-                    loop.observe(repair)
+                self.assertIsNone(loop.evidence()["socket_napi_ids"]["repair"])
+                loop.observe(repair)
+            self.assertEqual(loop.evidence()["socket_napi_ids"], {"data": 88, "repair": 89})
             ep.close.assert_called_once()
 
     def test_fullbusy_loop_with_simulated_device(self):
@@ -239,6 +241,9 @@ class FullBusyTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), block(b"A"))
             record = json.loads(summary.read_text())
             self.assertEqual(record["napi_id"], 88)
+            self.assertEqual(record["fullbusy"]["socket_napi_ids"], {"data": 88})
+            self.assertTrue(record["fullbusy"]["exit_verified"])
+            self.assertTrue(record["fullbusy"]["epoll_verified"])
             self.assertTrue(record["complete"])
             self.assertEqual(record["mode"], "fullbusy")
 
@@ -267,9 +272,45 @@ class FullBusyTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 napi_control.change("setup", "eth0", root)
             read.return_value = (88, napi.FULLBUSY)
-            napi_control.change("restore", "eth0", root)
+            with mock.patch("fullbusy.configure", side_effect=ValueError("ioctl failed")):
+                napi_control.change("restore", "eth0", root)
             apply.assert_called_with("eth0", 88, [1, 2, 3])
             self.assertFalse(list(root.iterdir()))
+
+    def test_socket_migration_at_exit_invalidates_run(self):
+        data, repair = mock.Mock(), mock.Mock()
+        data.fileno.return_value, repair.fileno.return_value = 4, 5
+        data.getsockopt.return_value = 88
+        repair.getsockopt.side_effect = [88, 99]
+        with mock.patch("fullbusy.select.epoll"), mock.patch("fullbusy.configure"), \
+                mock.patch("napi.read", return_value=(88, napi.FULLBUSY)):
+            with self.assertRaisesRegex(ValueError, "repair expected NAPI ID"), \
+                    fullbusy.FullBusy("eth0", [data, repair]) as loop:
+                loop.observe(data)
+                loop.observe(repair)
+            self.assertFalse(loop.evidence()["exit_verified"])
+            self.assertEqual(loop.evidence()["socket_napi_ids"]["repair"], 99)
+
+    def test_setup_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("fullbusy.configure"), \
+                mock.patch("socket.if_nametoindex", return_value=7), \
+                mock.patch("napi.read", return_value=(88, (1, 2, 3))), \
+                mock.patch("napi.apply", side_effect=[OSError("write failed"), None]) as apply:
+            with self.assertRaisesRegex(OSError, "write failed"):
+                napi_control.change("setup", "eth0", Path(tmp))
+            apply.assert_called_with("eth0", 88, (1, 2, 3))
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_missing_and_reset_counters(self):
+        old = {"UdpInErrors": 20, "UdpRcvbufErrors": 7}
+        new = {"UdpInErrors": 1, "UdpRcvbufErrors": 8}
+        with mock.patch("receiver_metrics.udp", side_effect=[old, new, None, new]):
+            reset = replay.Metrics().finish()
+            missing = replay.Metrics().finish()
+        self.assertEqual(reset["udp_delta"], {"UdpInErrors": None, "UdpRcvbufErrors": 1})
+        self.assertIsNone(missing["udp_delta"])
+        self.assertTrue(reset["metric_warnings"])
+        self.assertTrue(missing["metric_warnings"])
 
     def test_host_metrics(self):
         old = {"UdpInErrors": 7, "UdpRcvbufErrors": 6}
